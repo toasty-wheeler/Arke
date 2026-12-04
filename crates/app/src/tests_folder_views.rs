@@ -485,3 +485,58 @@ fn downloads_default_applies_when_the_places_arrive(cx: &mut TestAppContext) {
         v.sort.column == SortColumn::Modified && !v.sort.ascending
     });
 }
+
+/// "Pick the view from folder contents": a folder of mostly pictures with no remembered view
+/// opens as Icons, a folder of text stays on the default, nothing is recorded for either, and a
+/// view picked in the picture folder is remembered and wins from then on.
+#[gpui::test]
+fn picture_folders_open_as_icons(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\pics",
+        vec![file("a.png", 10), file("b.jpg", 10), file("notes.txt", 10)],
+    );
+    fs.insert_dir(r"C:\docs", vec![file("a.txt", 1), file("b.md", 1)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\docs");
+    wait_until(cx, &view, "load docs", loaded(r"C:\docs"));
+    change_settings(cx, |s| s.auto_folder_views = true);
+
+    go(&view, cx, r"C:\pics");
+    cx.run_until_parked();
+    assert_eq!(view_mode(&view, cx), ViewMode::Icons, "pictures: icons");
+    assert_eq!(
+        remembered(cx, r"C:\pics"),
+        None,
+        "picked from contents, not recorded"
+    );
+
+    go(&view, cx, r"C:\docs");
+    cx.run_until_parked();
+    assert_eq!(view_mode(&view, cx), ViewMode::Details, "text: the default");
+
+    go(&view, cx, r"C:\pics");
+    cx.run_until_parked();
+    assert_eq!(view_mode(&view, cx), ViewMode::Icons);
+    // The user's pick wins and is remembered.
+    cx.simulate_keystrokes("ctrl-shift-6");
+    assert_eq!(view_mode(&view, cx), ViewMode::Details);
+    assert!(remembered(cx, r"C:\pics").is_some());
+    go(&view, cx, r"C:\docs");
+    go(&view, cx, r"C:\pics");
+    cx.run_until_parked();
+    assert_eq!(
+        view_mode(&view, cx),
+        ViewMode::Details,
+        "remembered pick wins"
+    );
+
+    // Off: picture folders keep the default.
+    change_settings(cx, |s| s.auto_folder_views = false);
+    cx.update(|_, cx| {
+        FolderViewStore::global(cx).update(cx, FolderViewStore::clear);
+    });
+    go(&view, cx, r"C:\docs");
+    go(&view, cx, r"C:\pics");
+    cx.run_until_parked();
+    assert_eq!(view_mode(&view, cx), ViewMode::Details, "setting off");
+}

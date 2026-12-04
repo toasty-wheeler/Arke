@@ -851,6 +851,9 @@ pub(crate) struct Explorer {
     tree: tree::Tree,
     /// Current grid column count, computed from the width during render.
     pub(crate) grid_cols: usize,
+    /// Space between grid columns: the width left over from whole tiles, shared out evenly so the
+    /// grid reaches across the pane as in File Explorer, instead of leaving a strip on the right.
+    pub(crate) grid_gap: Pixels,
     pub(crate) media: Entity<MediaStore>,
     /// Parent window (HWND) for file operation dialogs.
     owner: Option<isize>,
@@ -1117,6 +1120,7 @@ impl Explorer {
             // A benchmark measures a fixed view, never one saved by the user
             folder_view: folder_view::State::new(
                 settings.read(cx).settings.remember_folder_views && bench.is_none(),
+                settings.read(cx).settings.auto_folder_views && bench.is_none(),
                 folder_views.read(cx),
             ),
             show_extensions: settings.read(cx).settings.show_extensions,
@@ -1209,6 +1213,7 @@ impl Explorer {
             ui_scale: 1.,
             tree: tree::Tree::new(settings.read(cx).settings.details_tree),
             grid_cols: 1,
+            grid_gap: px(0.),
             media,
             owner: Self::owner_from(window),
             renaming: None,
@@ -2079,6 +2084,9 @@ impl Explorer {
                         stepped,
                         kind,
                     });
+                }
+                if complete {
+                    self.folder_view_on_listing(&path, &entries, cx);
                 }
                 let Some(model) = self.model.as_mut().filter(|m| m.generation == generation) else {
                     return;
@@ -3239,7 +3247,8 @@ impl Explorer {
         // show the defaults and remembered ones keep theirs. With it off, tabs still on the old
         // defaults follow and tabs changed by hand keep theirs.
         // Folder placement always follows the setting.
-        let policy = self.folder_view_settings(settings.remember_folder_views);
+        let policy =
+            self.folder_view_settings(settings.remember_folder_views, settings.auto_folder_views);
         let defaults = (settings.default_sort(), settings.default_view);
         if defaults != self.seen_defaults {
             use folder_view::DefaultsPolicy;

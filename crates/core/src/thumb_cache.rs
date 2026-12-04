@@ -27,7 +27,7 @@ use crate::thumbs::Thumbnail;
 /// JPEG quality for opaque thumbnails: no visible artifacts at thumbnail size.
 const JPEG_QUALITY: u8 = 90;
 /// File signature and format version; files from another version read as a miss.
-const MAGIC: &[u8; 5] = b"ARKT1";
+const MAGIC: &[u8; 5] = b"ARKT6";
 /// A read refreshes the file's time (for least-recently-used trimming) at most this often.
 const TOUCH_AFTER: Duration = Duration::from_hours(24);
 /// Trimming goes down to this share of the cap, so it doesn't run again after every write.

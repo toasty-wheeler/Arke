@@ -635,6 +635,9 @@ pub(crate) struct Settings {
     /// Remember the view and sort for each folder (`folder_views.rs`), like Windows File Explorer.
     /// Off: every tab keeps its own view and sort, following the defaults until changed.
     pub(crate) remember_folder_views: bool,
+    /// A folder with no remembered view opens as Icons when it is a Pictures or Videos folder, as
+    /// File Explorer would show it (`folder_type.rs`).
+    pub(crate) auto_folder_views: bool,
     /// Keep running in the background after the last window closes, for faster reopening.
     pub(crate) keep_running: bool,
     /// Show folders opened from anywhere in Arke instead of File Explorer (`win_takeover.rs`).
@@ -845,6 +848,7 @@ impl Default for Settings {
             folders: FolderOrder::default(),
             default_view: ViewMode::default(),
             remember_folder_views: true,
+            auto_folder_views: true,
             keep_running: true,
             open_folders_in_arke: false,
             win_e_opens_arke: false,
@@ -1173,8 +1177,12 @@ impl SettingsStore {
     pub(crate) fn init(path: Option<PathBuf>, cx: &mut App) -> Entity<Self> {
         let store = Self::unread(path.clone(), cx);
         // Tests compare whole menus: the one-time line in More options is left to its own test.
+        // And folders open in the view a test expects: picking it from the contents has its own test.
         #[cfg(test)]
-        store.update(cx, |s, _| s.settings.pin_hint_seen = true);
+        store.update(cx, |s, _| {
+            s.settings.pin_hint_seen = true;
+            s.settings.auto_folder_views = false;
+        });
         if let Some(path) = path {
             let (tx, rx) = flume::bounded::<(Settings, bool)>(1);
             let spawned = std::thread::Builder::new()

@@ -247,6 +247,91 @@ pub(crate) fn registered_default_icon(ext: &str) -> Option<String> {
     registry::classes_default(&format!(r"{prog_id}\DefaultIcon"))
 }
 
+/// Whether a program registered a thumbnail handler for files of type `ext` (no dot), as File
+/// Explorer finds it: an `IThumbnailProvider` (PureRef) or a legacy `IExtractImage` (Clip
+/// Studio) under the extension, its ProgId, `SystemFileAssociations` or its perceived type. Not
+/// the `*` fallbacks every type has. Read only. Background thread.
+pub(crate) fn registered_thumbnailer(ext: &str) -> bool {
+    use windows::Win32::UI::Shell::{ASSOCF_NONE, ASSOCSTR_SHELLEXTENSION, AssocQueryStringW};
+    use windows::core::PWSTR;
+
+    /// `IThumbnailProvider` and `IExtractImage` handler keys under `ShellEx`.
+    const HANDLERS: [&str; 2] = [
+        "{e357fccd-a995-4576-b01f-234630154e96}",
+        "{BB2E617C-0920-11d1-9A0B-00C04FC2D6C1}",
+    ];
+    let assoc = crate::win_fileops::wide(std::ffi::OsStr::new(&format!(".{ext}")));
+    HANDLERS.iter().any(|handler| {
+        let extra = crate::win_fileops::wide(std::ffi::OsStr::new(handler));
+        let mut buf = [0u16; 64];
+        let mut len = buf.len() as u32;
+        // SAFETY: assoc and extra are NUL-terminated; buf has `len` writable characters.
+        unsafe {
+            AssocQueryStringW(
+                ASSOCF_NONE,
+                ASSOCSTR_SHELLEXTENSION,
+                windows::core::PCWSTR(assoc.as_ptr()),
+                windows::core::PCWSTR(extra.as_ptr()),
+                Some(PWSTR(buf.as_mut_ptr())),
+                &raw mut len,
+            )
+        }
+        .is_ok()
+            && buf[0] == u16::from(b'{')
+    })
+}
+
+/// How File Explorer dresses thumbnails of files with extension `ext` (no dot), read as it reads
+/// it: values on the type's association keys (the user's choice of program, its ProgId, the
+/// extension, `SystemFileAssociations` and the perceived type). No `TypeOverlay` puts the type's
+/// icon in the corner; pictures register an empty one, for none. (A program's own overlay icon is
+/// shown as its type icon.) `Treatment` 3 is the film strip of videos. Background thread.
+pub(crate) fn thumbnail_treatment(ext: &str) -> crate::shell::ThumbnailTreatment {
+    use windows::Win32::UI::Shell::{
+        ASSOCDATA_VALUE, ASSOCF_NONE, AssocCreate, CLSID_QueryAssociations, IQueryAssociations,
+    };
+    use windows::core::PCWSTR;
+
+    /// `Treatment` of a film strip.
+    const FILM: u32 = 3;
+    let none = crate::shell::ThumbnailTreatment::default();
+    let Ok(_com) = Com::init() else {
+        return none;
+    };
+    // SAFETY: COM is initialized on this thread.
+    let Ok(query) = (unsafe { AssocCreate::<IQueryAssociations>(CLSID_QueryAssociations) }) else {
+        return none;
+    };
+    let assoc = wide(std::ffi::OsStr::new(&format!(".{ext}")));
+    // SAFETY: assoc is NUL-terminated and outlives the call.
+    if unsafe { query.Init(ASSOCF_NONE, PCWSTR(assoc.as_ptr()), None, None) }.is_err() {
+        return none;
+    }
+    let value = |name: &str| -> Option<Vec<u8>> {
+        let name = wide(std::ffi::OsStr::new(name));
+        let mut buf = [0u8; 1040];
+        let mut len = buf.len() as u32;
+        // SAFETY: name is NUL-terminated; buf has `len` writable bytes.
+        unsafe {
+            query.GetData(
+                ASSOCF_NONE,
+                ASSOCDATA_VALUE,
+                PCWSTR(name.as_ptr()),
+                Some(buf.as_mut_ptr().cast()),
+                Some(&raw mut len),
+            )
+        }
+        .ok()?;
+        Some(buf[..(len as usize).min(buf.len())].to_vec())
+    };
+    crate::shell::ThumbnailTreatment {
+        type_overlay: value("TypeOverlay").is_none_or(|text| text.iter().any(|&b| b != 0)),
+        film: value("Treatment")
+            .and_then(|data| data.first_chunk::<4>().map(|n| u32::from_le_bytes(*n)))
+            == Some(FILM),
+    }
+}
+
 /// Read-only registry access for the type lookups.
 mod registry {
     use windows::Win32::System::Registry::{
@@ -321,6 +406,63 @@ mod registry {
         let _ = unsafe { RegCloseKey(handle) };
         true
     }
+}
+
+/// The icon of the program that opens files with extension `ext` (no dot), as File Explorer puts
+/// it on their thumbnails (Clip Studio's on `.clip` files, the player's on videos). `None` when
+/// no program of its own opens them (Windows' hosts like `rundll32` stand in for a few types,
+/// and apps from the Store have no program file to take an icon from). Background thread.
+pub(crate) fn opener_icon(ext: &str) -> Option<Thumbnail> {
+    use windows::Win32::UI::Shell::{ASSOCF_NONE, ASSOCSTR_EXECUTABLE, AssocQueryStringW};
+    use windows::core::PWSTR;
+
+    /// Windows' own programs that open a type on another's behalf: their icon says nothing.
+    const HOSTS: [&str; 4] = [
+        "rundll32.exe",
+        "dllhost.exe",
+        "explorer.exe",
+        "openwith.exe",
+    ];
+    let _com = Com::init().ok()?;
+    let assoc = wide(std::ffi::OsStr::new(&format!(".{ext}")));
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: assoc is NUL-terminated; buf has `len` writable characters.
+    unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE,
+            ASSOCSTR_EXECUTABLE,
+            PCWSTR(assoc.as_ptr()),
+            PCWSTR::null(),
+            Some(PWSTR(buf.as_mut_ptr())),
+            &raw mut len,
+        )
+    }
+    .ok()
+    .ok()?;
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let exe = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..end]));
+    let name = exe.file_name()?.to_str()?.to_lowercase();
+    if HOSTS.contains(&name.as_str()) || !exe.is_file() {
+        return None;
+    }
+    let path = wide(exe.as_os_str());
+    let mut info = SHFILEINFOW::default();
+    // SAFETY: path is NUL-terminated; info is a correctly sized out struct. Reads the program's
+    // icon resource.
+    let ok = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(path.as_ptr()),
+            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&raw mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    index_icon(info.iIcon)
 }
 
 /// Index in the system image list of the icon for `name` with `attributes`, from the name's
@@ -808,5 +950,44 @@ mod tests {
         assert!(picked.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         // Nothing visible at all: nothing to show.
         assert_eq!(pick_icon([Some(square(48, (0, 0, 0, 0)))]), None);
+    }
+}
+
+#[cfg(test)]
+mod thumbnailer_tests {
+    /// Depends on what is installed, so not run by default: `cargo test thumbnailers -- --ignored
+    /// --nocapture` lists which types have a program's thumbnail handler on this machine.
+    #[test]
+    #[ignore = "depends on the programs installed"]
+    #[allow(clippy::print_stdout, reason = "lists what this machine has")]
+    fn thumbnailers_on_this_machine() {
+        for ext in [
+            "pur",
+            "clip",
+            "psd",
+            "heic",
+            "txt",
+            "zip",
+            "nonexistent-ext",
+        ] {
+            println!("{ext}: {}", super::registered_thumbnailer(ext));
+        }
+        assert!(!super::registered_thumbnailer("nonexistent-ext"));
+    }
+
+    /// `cargo test treatments -- --ignored --nocapture`: how Explorer dresses these types here.
+    #[test]
+    #[ignore = "depends on the programs installed"]
+    #[allow(clippy::print_stdout, reason = "lists what this machine has")]
+    fn treatments_on_this_machine() {
+        for ext in [
+            "clip", "pur", "mp4", "mkv", "webm", "jpg", "png", "psd", "pdf", "txt",
+        ] {
+            let opener = super::opener_icon(ext).map(|t| (t.width, t.height));
+            println!(
+                "{ext}: {:?}, opener icon {opener:?}",
+                super::thumbnail_treatment(ext)
+            );
+        }
     }
 }

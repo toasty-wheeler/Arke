@@ -1654,6 +1654,14 @@ impl Workspace {
                 ),
             ),
             folder_views_card(s, cx),
+            card(
+                Icon::Folder,
+                t!("settings.auto_folder_views"),
+                Some(t!("settings.auto_folder_views_desc")),
+                switch("auto-folder-views", s.auto_folder_views, |st| {
+                    st.auto_folder_views = !st.auto_folder_views;
+                }),
+            ),
         ];
         let mut startup = vec![
             card(
@@ -1834,7 +1842,7 @@ impl Workspace {
             sorting,
             &[
                 (Some(t!("settings.group_new_tabs")), &[3, 4, 5, 8]),
-                (Some(t!("settings.group_folder_views")), &[9]),
+                (Some(t!("settings.group_folder_views")), &[9, 10]),
                 (Some(t!("settings.group_details")), &[0, 1, 2, 6, 7]),
             ],
         );

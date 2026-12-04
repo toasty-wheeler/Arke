@@ -1057,6 +1057,16 @@ impl Shell for WinShell {
         crate::win_dragimage::registered_type_icon(ext)
     }
 
+    fn thumbnail_treatment(&self, ext: &str) -> crate::shell::ThumbnailTreatment {
+        debug_assert!(!arke_core::fs::is_ui_thread());
+        crate::win_dragimage::thumbnail_treatment(ext)
+    }
+
+    fn opener_icon(&self, ext: &str) -> Option<arke_core::thumbs::Thumbnail> {
+        debug_assert!(!arke_core::fs::is_ui_thread());
+        crate::win_dragimage::opener_icon(ext)
+    }
+
     fn video_thumbnail(
         &self,
         path: &Path,
@@ -1064,6 +1074,16 @@ impl Shell for WinShell {
     ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
         debug_assert!(!arke_core::fs::is_ui_thread());
         crate::thumb_host::video_thumbnail(path, max_side)
+            .map_err(|e| ShellError::Host(e.to_string()))
+    }
+
+    fn shell_thumbnail(
+        &self,
+        path: &Path,
+        max_side: u32,
+    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+        debug_assert!(!arke_core::fs::is_ui_thread());
+        crate::thumb_host::shell_thumbnail(path, max_side)
             .map_err(|e| ShellError::Host(e.to_string()))
     }
 

@@ -19,8 +19,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use arke_core::Entry;
 use arke_core::filetype::{
-    MAX_THUMBNAIL_SOURCE, can_pdf_thumbnail, can_thumbnail, can_video_thumbnail, wants_system_icon,
-    wants_type_icon,
+    MAX_THUMBNAIL_SOURCE, can_pdf_thumbnail, can_shell_thumbnail, can_thumbnail,
+    can_video_thumbnail, wants_system_icon, wants_type_icon,
 };
 use arke_core::loader::Loader;
 use arke_core::thumb_cache::{ThumbCache, ThumbKey};
@@ -29,9 +29,116 @@ use gpui::{App, AppContext, Context, Entity, Global, RenderImage, Task};
 use parking_lot::Mutex;
 
 use crate::explorer::Services;
+use crate::shell::{Shell, ThumbnailTreatment};
 
 /// System icon pixel size (the grid shows them at 64 px, the list at 16).
 pub(crate) const SYSTEM_ICON_SIZE: u32 = 64;
+/// Smallest size a picture is fitted to: views tell system icons (at most [`SYSTEM_ICON_SIZE`]
+/// on their longest side) from pictures by size.
+pub(crate) const MIN_FIT: u32 = SYSTEM_ICON_SIZE + 1;
+
+/// `thumb` scaled down to `fit` device pixels on its longest side (`0`: unchanged), with a
+/// Lanczos3 filter: as crisp as File Explorer's thumbnails (Catmull-Rom is visibly softer), and
+/// without the GPU's linear blur.
+pub(crate) fn fit_thumbnail(thumb: Option<Thumbnail>, fit: u32) -> Option<Thumbnail> {
+    let t = thumb?;
+    let longest = t.width.max(t.height);
+    if fit == 0 || longest <= fit {
+        return Some(t);
+    }
+    let scale = f64::from(fit) / f64::from(longest);
+    let side = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+    let (w, h) = (side(t.width), side(t.height));
+    let Some(source) = image::RgbaImage::from_raw(t.width, t.height, t.rgba.clone()) else {
+        return Some(t);
+    };
+    let small = image::imageops::resize(&source, w, h, image::imageops::FilterType::Lanczos3);
+    Some(Thumbnail {
+        width: w,
+        height: h,
+        rgba: small.into_raw(),
+    })
+}
+
+/// Size to ask Windows for a thumbnail at when `px` is wanted: never below 256 px, the size
+/// Windows keeps in its own thumbnail cache (so asking costs no more) and scales well from.
+/// Windows' own scaling to small sizes is soft; Arke scales the 256 px picture down itself.
+const fn windows_thumbnail_size(px: u32) -> u32 {
+    if px < WINDOWS_THUMBNAIL_SIZE {
+        WINDOWS_THUMBNAIL_SIZE
+    } else {
+        px
+    }
+}
+
+/// See [`windows_thumbnail_size`].
+const WINDOWS_THUMBNAIL_SIZE: u32 = 256;
+
+/// The picture for `key` as drawn, from the cache or made: the decoded thumbnail (cached, or made
+/// by `make`) fitted to [`MediaKey::fit`], with the fitted copy cached too, so showing it again
+/// (scrolling back) is a decode of a small picture and never another scaling. Background thread.
+fn load_shown(key: &MediaKey, make: impl FnOnce() -> Option<Thumbnail>) -> Option<Thumbnail> {
+    load_shown_with(key, make, |thumb| thumb)
+}
+
+/// [`load_shown`] for a video or another program's file: in the grid, dressed the way File
+/// Explorer dresses its type ([`crate::thumb_dress`]: film strip, the type's icon in a corner),
+/// so it isn't taken for a picture. Background thread.
+fn load_shown_dressed(
+    key: &MediaKey,
+    shell: &dyn Shell,
+    make: impl FnOnce() -> Option<Thumbnail>,
+) -> Option<Thumbnail> {
+    load_shown_with(key, make, |thumb| {
+        let ext = key
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_lowercase();
+        let (treatment, icon) = treatment(shell, &ext);
+        crate::thumb_dress::dress(thumb, key.fit, treatment, icon.as_deref())
+    })
+}
+
+/// Per extension: how File Explorer dresses its thumbnails, and the type's icon for it.
+type Treatment = (ThumbnailTreatment, Option<Arc<Thumbnail>>);
+static TREATMENTS: LazyLock<Mutex<HashMap<String, Treatment>>> = LazyLock::new(Mutex::default);
+
+/// [`Shell::thumbnail_treatment`] of `ext` and, if it calls for one, the icon for the corner:
+/// the program that opens the type (as File Explorer has it), else the type's icon. Asked once
+/// per extension a run. Background thread.
+fn treatment(shell: &dyn Shell, ext: &str) -> Treatment {
+    if let Some(known) = TREATMENTS.lock().get(ext) {
+        return known.clone();
+    }
+    let treatment = shell.thumbnail_treatment(ext);
+    let icon = treatment
+        .type_overlay
+        .then(|| shell.opener_icon(ext).or_else(|| shell.type_icon(ext)))
+        .flatten()
+        .map(Arc::new);
+    let known = (treatment, icon);
+    TREATMENTS.lock().insert(ext.to_owned(), known.clone());
+    known
+}
+
+/// The picture for `key` as drawn ([`load_shown`]), with `finish` applied to the fitted copy
+/// before it is cached. Background thread.
+fn load_shown_with(
+    key: &MediaKey,
+    make: impl FnOnce() -> Option<Thumbnail>,
+    finish: impl FnOnce(Thumbnail) -> Thumbnail,
+) -> Option<Thumbnail> {
+    let source = key.thumb_key();
+    if key.fit == 0 {
+        return thumb_cache().load(&source, make);
+    }
+    thumb_cache().load(&key.shown_key(), || {
+        fit_thumbnail(thumb_cache().load(&source, make), key.fit).map(finish)
+    })
+}
+
 /// Path of a type icon's key: `*` can't be in a file name, so it never names a file.
 const TYPE_ICON_PREFIX: &str = "*.";
 /// Decoded pixel bytes kept beyond what is on screen and a page around it. A 192px thumbnail is
@@ -68,12 +175,23 @@ pub(crate) enum MediaKind {
     Video,
     /// A PDF's first page, rendered by Windows in process (the same renderer as the preview).
     Pdf,
+    /// Another type's thumbnail from the handler a program registered with Windows (PureRef,
+    /// Clip Studio, codecs), made in a separate process like videos (`thumb_host.rs`).
+    Shell,
 }
 
 impl MediaKind {
     /// A picture of the content (shown like a photo), not an icon.
+    /// Dressed in the grid the way File Explorer dresses its type ([`load_shown_dressed`]).
+    const fn is_dressed(self) -> bool {
+        matches!(self, Self::Video | Self::Shell)
+    }
+
     pub(crate) const fn is_picture(self) -> bool {
-        matches!(self, Self::Thumbnail | Self::Video | Self::Pdf)
+        matches!(
+            self,
+            Self::Thumbnail | Self::Video | Self::Pdf | Self::Shell
+        )
     }
 }
 
@@ -87,6 +205,12 @@ pub(crate) struct MediaKey {
     pub(crate) kind: MediaKind,
     /// Longest side to decode a thumbnail at; 0 for system icons.
     px: u32,
+    /// Longest side it is drawn at, in device pixels; 0 to draw it as decoded. The decoded
+    /// thumbnail ([`Self::px`], one of a few fixed sizes so the caches are shared) is scaled to
+    /// this once, with a good filter, on the loader thread: the GPU scales images with a plain
+    /// linear filter and no mipmaps, which made every thumbnail drawn smaller than decoded look
+    /// soft (88 px tiles drawn from 96 px pictures), and broke up thin lines.
+    fit: u32,
 }
 
 /// Per extension: whether the registered icon is the file itself (so no type icon exists), as
@@ -140,6 +264,72 @@ pub(crate) fn start_icon_probe(
     }
 }
 
+/// Per extension: whether a program registered a thumbnail handler for the type with Windows, as
+/// far as the background lookup ([`start_thumbnailer_probe`]) has found out; `false` until it
+/// answers.
+static THUMBNAILERS: LazyLock<Mutex<PerFileIcons>> = LazyLock::new(Mutex::default);
+static THUMBNAILER_PROBE: OnceLock<flume::Sender<String>> = OnceLock::new();
+
+fn has_thumbnailer(ext: &str) -> bool {
+    let mut state = THUMBNAILERS.lock();
+    if let Some(&known) = state.known.get(ext) {
+        return known;
+    }
+    if let Some(probe) = THUMBNAILER_PROBE.get()
+        && state.asked.insert(ext.to_owned())
+    {
+        let _ = probe.send(ext.to_owned());
+    }
+    drop(state);
+    false
+}
+
+/// Whether `entry` gets a thumbnail from a program's registered handler; `None` while the lookup
+/// for its type hasn't answered yet (it is asked for then).
+pub(crate) fn shell_thumbnail_known(entry: &Entry) -> Option<bool> {
+    if !can_shell_thumbnail(entry) {
+        return Some(false);
+    }
+    let ext = entry.extension();
+    if let Some(&known) = THUMBNAILERS.lock().known.get(ext) {
+        return Some(known);
+    }
+    has_thumbnailer(ext);
+    // No lookup running (tests, or it couldn't start): nothing will answer
+    if THUMBNAILER_PROBE.get().is_some() {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// Starts the thread that looks up whether each extension asked about has a thumbnail handler
+/// (`source`; the registry is never read on the UI thread). `changed` runs after answers
+/// arrived, so views ask for the thumbnails.
+pub(crate) fn start_thumbnailer_probe(
+    source: impl Fn(&str) -> bool + Send + 'static,
+    changed: impl Fn() + Send + 'static,
+) {
+    let (tx, rx) = flume::unbounded::<String>();
+    if THUMBNAILER_PROBE.set(tx).is_err() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("thumbnailer-probe".into())
+        .spawn(move || {
+            while let Ok(ext) = rx.recv() {
+                let found = source(&ext);
+                THUMBNAILERS.lock().known.insert(ext, found);
+                if found {
+                    changed();
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        log::warn!("thumbnailer probe thread: {e}");
+    }
+}
+
 impl MediaKey {
     /// Whether (and which) media this item needs, with thumbnails at the default size. With
     /// `thumbnails` false (Details view) only system icons.
@@ -155,6 +345,21 @@ impl MediaKey {
 
     /// Key for the file at `path` (whose listing entry is `entry`).
     pub(crate) fn at(path: PathBuf, entry: &Entry, thumbnail_px: Option<u32>) -> Option<Self> {
+        if let Some(px) = thumbnail_px
+            && can_shell_thumbnail(entry)
+            && has_thumbnailer(entry.extension())
+        {
+            // A program's own thumbnail handler (PureRef, Clip Studio, …). Until it arrives, or if
+            // it can't make one, the view shows the type icon ([`Self::fallback`]).
+            return Some(Self {
+                path,
+                modified: entry.modified,
+                size: entry.size,
+                kind: MediaKind::Shell,
+                px,
+                fit: 0,
+            });
+        }
         if wants_type_icon(entry)
             && !entry.is_cloud_placeholder()
             && icon_is_per_file(entry.extension())
@@ -167,6 +372,7 @@ impl MediaKey {
                 size: entry.size,
                 kind: MediaKind::SystemIcon,
                 px: 0,
+                fit: 0,
             });
         }
         if let Some(key) = Self::type_icon(entry) {
@@ -190,6 +396,7 @@ impl MediaKey {
             size: entry.size,
             kind,
             px,
+            fit: 0,
         })
     }
 
@@ -205,7 +412,24 @@ impl MediaKey {
             size: 0,
             kind: MediaKind::SystemIcon,
             px: 0,
+            fit: 0,
         })
+    }
+
+    /// What to show in place of a shell thumbnail that isn't in (yet, or at all): the icon the
+    /// item would have had without it.
+    pub(crate) fn fallback(&self, entry: &Entry) -> Option<Self> {
+        (self.kind == MediaKind::Shell).then(|| Self::at(self.path.clone(), entry, None))?
+    }
+
+    /// This key, drawn with its longest side `fit` device pixels (pictures only; system icons stay
+    /// as they are). Never below [`MIN_FIT`], so a picture is never mistaken for an icon.
+    pub(crate) fn fitted(mut self, fit: u32) -> Self {
+        // Dressed ones are always fitted in the grid: that copy is the one dressed.
+        if self.kind.is_picture() && (fit < self.px || self.kind.is_dressed()) {
+            self.fit = fit.max(MIN_FIT);
+        }
+        self
     }
 
     /// The extension of a [`Self::type_icon`] key.
@@ -213,6 +437,22 @@ impl MediaKey {
         self.path.to_str()?.strip_prefix(TYPE_ICON_PREFIX)
     }
 
+    /// The cache key of the picture as drawn: fitted ([`Self::fit`]) where it is drawn smaller
+    /// than decoded. Fitted sizes fall between the decode sizes, so never name a decoded one.
+    fn shown_key(&self) -> ThumbKey {
+        /// Marks a dressed copy's size, so it never names the plain picture at that size.
+        const DRESSED: u32 = 1 << 31;
+        let mut key = self.thumb_key();
+        if self.fit > 0 {
+            key.px = self.fit;
+            if self.kind.is_dressed() {
+                key.px |= DRESSED;
+            }
+        }
+        key
+    }
+
+    /// The cache key of the picture as decoded (one of [`SOURCE_SIZES`]).
     fn thumb_key(&self) -> ThumbKey {
         ThumbKey {
             path: self.path.clone(),
@@ -246,6 +486,7 @@ pub(crate) struct MediaStore {
     icons: Loader<MediaKey>,
     videos: Loader<MediaKey>,
     pdfs: Loader<MediaKey>,
+    shells: Loader<MediaKey>,
     last_wanted: Vec<MediaKey>,
     /// Wanted by the main list (in priority order)
     main_wanted: Vec<MediaKey>,
@@ -372,7 +613,7 @@ impl MediaStore {
             Loader::new("thumbnail", 3, move |key: &MediaKey| {
                 #[cfg(test)]
                 THUMBNAIL_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let thumb = thumb_cache().load(&key.thumb_key(), || {
+                let thumb = load_shown(key, || {
                     fs.read(&key.path, MAX_THUMBNAIL_SOURCE)
                         .ok()
                         .and_then(|bytes| decode_thumbnail(&bytes, key.px.max(1)).ok())
@@ -405,13 +646,14 @@ impl MediaStore {
                     None
                 } else {
                     let mut unavailable = false;
-                    let made = thumb_cache().load(&thumb_key, || {
-                        shell
-                            .video_thumbnail(&key.path, key.px.max(1))
+                    let made = load_shown_dressed(key, &*shell, || {
+                        let picture = shell
+                            .video_thumbnail(&key.path, windows_thumbnail_size(key.px))
                             .unwrap_or_else(|_| {
                                 unavailable = true;
                                 None
-                            })
+                            });
+                        fit_thumbnail(picture, key.px)
                     });
                     if unavailable {
                         let _ = tx.send(MediaEvent::Unavailable(key.clone()));
@@ -434,7 +676,7 @@ impl MediaStore {
             // can't be asked at all says nothing about the file, so nothing is remembered.
             Loader::new("pdf-thumbnail", 2, move |key: &MediaKey| {
                 let mut unavailable = false;
-                let thumb = thumb_cache().load(&key.thumb_key(), || {
+                let thumb = load_shown(key, || {
                     shell
                         .pdf_thumbnail(&key.path, key.px.max(1))
                         .unwrap_or_else(|_| {
@@ -446,6 +688,39 @@ impl MediaStore {
                     let _ = tx.send(MediaEvent::Unavailable(key.clone()));
                     return;
                 }
+                let _ = tx.send(MediaEvent::Loaded(key.clone(), thumb));
+            })
+        };
+        let shells = {
+            let shell = Arc::clone(&services.shell);
+            let tx = tx.clone();
+            // Like videos: made in a host process (a program's handler may hang or crash), and a
+            // file it had none for isn't asked again this run.
+            let failed: Arc<parking_lot::Mutex<HashSet<ThumbKey>>> = Arc::default();
+            Loader::new("shell-thumbnail", 1, move |key: &MediaKey| {
+                let thumb_key = key.thumb_key();
+                let thumb = if failed.lock().contains(&thumb_key) {
+                    None
+                } else {
+                    let mut unavailable = false;
+                    let made = load_shown_dressed(key, &*shell, || {
+                        let picture = shell
+                            .shell_thumbnail(&key.path, windows_thumbnail_size(key.px))
+                            .unwrap_or_else(|_| {
+                                unavailable = true;
+                                None
+                            });
+                        fit_thumbnail(picture, key.px)
+                    });
+                    if unavailable {
+                        let _ = tx.send(MediaEvent::Unavailable(key.clone()));
+                        return;
+                    }
+                    if made.is_none() {
+                        failed.lock().insert(thumb_key);
+                    }
+                    made
+                };
                 let _ = tx.send(MediaEvent::Loaded(key.clone(), thumb));
             })
         };
@@ -466,6 +741,7 @@ impl MediaStore {
             icons,
             videos,
             pdfs,
+            shells,
             last_wanted: Vec::new(),
             main_wanted: Vec::new(),
             side_wanted: Vec::new(),
@@ -486,6 +762,7 @@ impl MediaStore {
                     MediaKind::SystemIcon => self.icons.acknowledge(&key),
                     MediaKind::Video => self.videos.acknowledge(&key),
                     MediaKind::Pdf => self.pdfs.acknowledge(&key),
+                    MediaKind::Shell => self.shells.acknowledge(&key),
                 }
                 self.insert(key, thumb);
                 self.evict(cx);
@@ -493,6 +770,7 @@ impl MediaStore {
             MediaEvent::Unavailable(key) => {
                 match key.kind {
                     MediaKind::Pdf => self.pdfs.acknowledge(&key),
+                    MediaKind::Shell => self.shells.acknowledge(&key),
                     _ => self.videos.acknowledge(&key),
                 }
                 // Asked again with the next change of what's wanted.
@@ -675,7 +953,7 @@ impl MediaStore {
                 continue;
             }
             if let Some(thumb) = thumb_cache()
-                .in_memory(&key.thumb_key())
+                .in_memory(&key.shown_key())
                 .and_then(|bytes| arke_core::thumb_cache::decode(&bytes))
             {
                 self.insert(key.clone(), Some(thumb));
@@ -711,8 +989,8 @@ impl MediaStore {
         if keys == self.last_wanted {
             return;
         }
-        let (mut thumbs, mut icons, mut videos, mut pdfs) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut thumbs, mut icons, mut videos, mut pdfs, mut shells) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for key in &keys {
             if self.cache.contains_key(key) {
                 continue;
@@ -722,12 +1000,14 @@ impl MediaStore {
                 MediaKind::SystemIcon => icons.push(key.clone()),
                 MediaKind::Video => videos.push(key.clone()),
                 MediaKind::Pdf => pdfs.push(key.clone()),
+                MediaKind::Shell => shells.push(key.clone()),
             }
         }
         self.thumbs.set_wanted(thumbs);
         self.icons.set_wanted(icons);
         self.videos.set_wanted(videos);
         self.pdfs.set_wanted(pdfs);
+        self.shells.set_wanted(shells);
         // Move used entries to the recent end so visible thumbnails aren't evicted.
         for key in &keys {
             if self.cache.get(key).is_some_and(Option::is_some)
@@ -816,5 +1096,34 @@ mod dark_mono_tests {
         assert!(bytes[0] > 100);
         // The original is untouched.
         assert_eq!(icon.original().as_bytes(0).unwrap()[0], 10);
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::{MIN_FIT, Thumbnail, fit_thumbnail};
+
+    fn thumb(width: u32, height: u32) -> Thumbnail {
+        Thumbnail {
+            width,
+            height,
+            rgba: vec![200; (width * height * 4) as usize],
+        }
+    }
+
+    /// Thumbnails are scaled to the exact size they are drawn at, keeping their shape; never up.
+    #[test]
+    fn thumbnails_are_fitted_to_the_drawn_size() {
+        let fitted = fit_thumbnail(Some(thumb(180, 256)), 88).unwrap();
+        assert_eq!((fitted.width, fitted.height), (62, 88));
+        assert_eq!(fitted.rgba.len(), 62 * 88 * 4);
+        let wide = fit_thumbnail(Some(thumb(256, 128)), 132).unwrap();
+        assert_eq!((wide.width, wide.height), (132, 66));
+        let small = fit_thumbnail(Some(thumb(40, 30)), 88).unwrap();
+        assert_eq!((small.width, small.height), (40, 30), "never enlarged");
+        let unfitted = fit_thumbnail(Some(thumb(96, 96)), 0).unwrap();
+        assert_eq!((unfitted.width, unfitted.height), (96, 96));
+        assert!(fit_thumbnail(None, 88).is_none());
+        const { assert!(MIN_FIT > super::SYSTEM_ICON_SIZE) };
     }
 }

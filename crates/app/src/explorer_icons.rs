@@ -370,6 +370,12 @@ impl Explorer {
     pub(crate) fn thumbnail_px(&self) -> u32 {
         arke_core::thumbs::source_size(f32::from(self.tile().image), self.ui_scale)
     }
+
+    /// Longest side thumbnails are drawn at in the grid, in device pixels: they are scaled to
+    /// exactly this so the GPU draws them pixel for pixel.
+    pub(crate) fn thumbnail_fit(&self) -> u32 {
+        (f32::from(self.tile().image) * self.ui_scale.max(1.)).round() as u32
+    }
 }
 
 #[cfg(test)]

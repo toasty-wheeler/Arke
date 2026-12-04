@@ -57,6 +57,9 @@ enum Kind {
     Video,
     /// First page of a PDF, from the Windows PDF renderer.
     Pdf,
+    /// Any other file's thumbnail from the handler a program registered with Windows (PureRef,
+    /// Clip Studio, image codecs). The same call as for videos.
+    Shell,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -122,7 +125,7 @@ pub(crate) fn run() {
 #[cfg(not(test))]
 fn make(kind: Kind, path: &Path, max_side: u32) -> Option<Thumbnail> {
     match kind {
-        Kind::Video => crate::win_icons::video_thumbnail(path, max_side),
+        Kind::Video | Kind::Shell => crate::win_icons::video_thumbnail(path, max_side),
         Kind::Pdf => crate::win_pdf::render_page(path, 0, (max_side, max_side))
             .ok()
             .map(|r| r.image),
@@ -183,6 +186,9 @@ struct State {
 
 /// The running video host and its bookkeeping.
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+/// The host for other programs' thumbnail handlers, separate from the video host so a slow
+/// handler never holds up videos and the other way round.
+static SHELL_STATE: OnceLock<Mutex<State>> = OnceLock::new();
 /// The PDF hosts, one per PDF loader thread so PDFs render two at a time as they did in-process;
 /// separate from the video host, so a slow video never holds up PDFs and a stuck PDF never holds
 /// up videos.
@@ -197,6 +203,17 @@ pub(crate) fn video_thumbnail(path: &Path, max_side: u32) -> Result<Option<Thumb
     ask(
         &mut STATE.get_or_init(Mutex::default).lock(),
         Kind::Video,
+        path,
+        max_side,
+    )
+}
+
+/// A program's thumbnail for a file of another type, fitted within `max_side`, from the host
+/// process. `Ok(None)` when it has none (no handler, or it hung or crashed twice).
+pub(crate) fn shell_thumbnail(path: &Path, max_side: u32) -> Result<Option<Thumbnail>, HostError> {
+    ask(
+        &mut SHELL_STATE.get_or_init(Mutex::default).lock(),
+        Kind::Shell,
         path,
         max_side,
     )

@@ -601,6 +601,8 @@ fn pause_button(paused: bool, cx: &mut Context<Explorer>) -> AnyElement {
         .tooltip_below(t!("ops.queue_pause_tip").into_owned())
         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
             crate::op_queue::set_paused(!paused);
+            // Yellow at once, not at the next progress tick.
+            crate::win_taskbar::sync(cx);
             cx.notify();
         }))
         .into_any_element()

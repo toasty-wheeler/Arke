@@ -132,7 +132,8 @@ impl Explorer {
             let left = theme::s_8();
             let tile = self.tile();
             let row = |y: Pixels| ((y - top) / tile.h).floor();
-            let col = |x: Pixels| ((x - left) / tile.w).floor();
+            // Each column is a tile and its share of the spare width (grid_gap).
+            let col = |x: Pixels| ((x - left) / (tile.w + self.grid_gap)).floor();
             let (r0, r1) = (row(y0).max(0.), row(y1));
             let (c0, c1) = (col(x0).max(0.), col(x1).min((cols - 1) as f32));
             // Grouped grid works per cell: find the cell rows that overlap the box.

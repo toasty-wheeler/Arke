@@ -790,6 +790,17 @@ pub(crate) fn run_menu_verb(
     Ok(true)
 }
 
+/// How File Explorer dresses a type's thumbnails in its grid, as the type's registration says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ThumbnailTreatment {
+    /// The opening program's icon in the thumbnail's corner (no `TypeOverlay` registered;
+    /// pictures register an empty one), so a video or a Clip Studio file isn't taken for a
+    /// picture.
+    pub(crate) type_overlay: bool,
+    /// Film-strip edges (`Treatment` 3, which videos have).
+    pub(crate) film: bool,
+}
+
 pub(crate) trait Shell: Send + Sync + 'static {
     /// Last access time and space on disk of an item. Reads attributes only: a cloud file that is
     /// not on this device is never downloaded. Background thread.
@@ -1014,6 +1025,33 @@ pub(crate) trait Shell: Send + Sync + 'static {
     ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
         let _ = (path, max_side);
         Ok(None)
+    }
+
+    /// The thumbnail a program's registered handler makes for a file of another type (PureRef,
+    /// Clip Studio, image codecs), fitted within `max_side`, made in a separate process like
+    /// videos. Background thread. `Ok(None)`: the file has none. `Err`: none could be asked for.
+    fn shell_thumbnail(
+        &self,
+        path: &Path,
+        max_side: u32,
+    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+        let _ = (path, max_side);
+        Ok(None)
+    }
+
+    /// How File Explorer dresses thumbnails of type `ext` (lowercase, no dot): the type's icon in
+    /// a corner, film-strip edges. Reads the registry only. Background thread.
+    fn thumbnail_treatment(&self, ext: &str) -> ThumbnailTreatment {
+        let _ = ext;
+        ThumbnailTreatment::default()
+    }
+
+    /// The icon of the program that opens files of type `ext` (lowercase, no dot), which File
+    /// Explorer puts on their thumbnails; `None` when no program of its own does. Background
+    /// thread.
+    fn opener_icon(&self, ext: &str) -> Option<arke_core::thumbs::Thumbnail> {
+        let _ = ext;
+        None
     }
 
     /// "More options": reads the Windows context menu entries (including third-party shell extensions) for Arke to draw.

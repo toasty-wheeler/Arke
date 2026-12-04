@@ -1,5 +1,88 @@
 <p align="center"><img src="crates/app/assets/brand/arke.svg" width="96" alt="Arke logo"></p>
 
+<h1 align="center">Arke (native thumbnails fork)</h1>
+
+<p align="center">A fork of <a href="https://github.com/Koimsurai/Arke">Koimsurai/Arke</a> whose thumbnails and folder views work like File Explorer's.</p>
+
+## What this fork changes
+
+### Thumbnails for every file type Windows can preview
+
+Upstream Arke only shows thumbnails for formats it decodes itself (common images, videos, PDF).
+This fork also asks Windows for thumbnails, so any file type with a thumbnail handler installed
+gets one, just like in File Explorer. For example:
+
+- PureRef boards (`.pur`)
+- Clip Studio Paint files (`.clip`)
+- Photoshop files through SageThumbs, HEIC through Windows' codecs, and anything else a program
+  registers
+
+Arke finds the handler the same way Explorer does, so both modern and older-style handlers work.
+The handlers run in Arke's separate thumbnail process, so a slow or crashing one can't freeze or
+take down the window. While a thumbnail loads, or if a file has none, the type's icon shows instead.
+
+### Folders pick their view the way File Explorer does
+
+When you haven't chosen a view for a folder yet, Arke picks one like Explorer:
+
+1. the folder's own `desktop.ini` setting (folders you set to "Pictures" or "Videos" in Explorer's
+   Customize tab), then
+2. Windows' Pictures and Videos folders, then
+3. the folder's contents: if more than half of the files have thumbnails, it opens as an icon grid.
+
+Once you pick a view in a folder, Arke remembers it as before. You can turn this off under
+Settings › **Pick the view from folder contents**.
+
+### Sharper thumbnails
+
+Grid thumbnails are as sharp as File Explorer's at the same size. Arke asks Windows for 256 px
+pictures, then shrinks them itself to the exact pixel size of the tile with a sharp (Lanczos)
+filter. Before, the graphics card did the shrinking, which made them look soft.
+
+### Videos and other programs' files are easy to tell apart
+
+Like File Explorer, grid thumbnails get the same decorations Windows sets for each file type:
+
+- **Videos** get film-strip edges with sprocket holes, the same width on tall and wide videos.
+- **Files that aren't plain images** (videos, Clip Studio, PureRef…) show the logo of the program
+  that opens them in the bottom-right corner, such as Media Player Classic on videos.
+- **Images** stay clean, as in Explorer.
+
+These come from your own Windows settings, so if you change your default video player, the badge
+changes with it. The preview pane still shows the plain picture.
+
+### The icon grid uses the full width
+
+The icon grid now spreads its tiles across the whole pane, edge to edge like File Explorer, instead
+of leaving an unused strip on the right.
+
+### Copy progress on the taskbar
+
+Copying, moving or deleting files shows progress on Arke's taskbar button, like File Explorer:
+
+- **green** with the overall progress, moving while Windows is still counting the files,
+- **yellow** while the queue is paused,
+- **red** when an operation failed, until you look at its error in the progress list.
+
+### Building this fork
+
+Releases and auto-updates still come from upstream, so build this fork from source (see
+[Building from source](#building-from-source) below):
+
+```bash
+cargo build --release --bin arke
+```
+
+If the build stops with "Failed to run fxc", point `GPUI_FXC_PATH` at `fxc.exe` from a Windows SDK
+that has it, for example
+`C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe`.
+
+---
+
+<details>
+<summary><b>Original Arke README</b></summary>
+
+
 <h1 align="center">Arke</h1>
 
 <p align="center"><b>A file explorer for Windows that never freezes.</b><br>
@@ -481,3 +564,5 @@ a changed or older version.
 [AGPL-3.0](LICENSE). Third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and
 the full license texts of the dependencies in the exe in
 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) (also under Settings › About › Licenses).
+
+</details>

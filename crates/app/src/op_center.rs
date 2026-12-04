@@ -374,8 +374,11 @@ impl OpCenter {
             cx.spawn(async move |cx| {
                 loop {
                     cx.background_executor().timer(TICK).await;
-                    let more =
-                        cx.update(|cx| cx.update_global::<Self, _>(|center, _| center.tick()));
+                    let more = cx.update(|cx| {
+                        let more = cx.update_global::<Self, _>(|center, _| center.tick());
+                        crate::win_taskbar::sync(cx);
+                        more
+                    });
                     if !more {
                         break;
                     }
@@ -413,6 +416,7 @@ impl OpCenter {
             center.unseen = Some(center.unseen.unwrap_or(false) || failed);
             center.trim();
         });
+        crate::win_taskbar::sync(cx);
     }
 
     /// Drops a job that stopped only to ask something (an archive's password, #346): the retry
@@ -422,6 +426,7 @@ impl OpCenter {
             return;
         }
         cx.update_global::<Self, _>(|center, _| center.jobs.retain(|job| job.id != id));
+        crate::win_taskbar::sync(cx);
     }
 
     /// The finished job can be undone with this undo history id.
@@ -548,6 +553,8 @@ impl OpCenter {
     pub(crate) fn mark_seen(cx: &mut App) {
         if cx.try_global::<Self>().is_some_and(|c| c.unseen.is_some()) {
             cx.update_global::<Self, _>(|center, _| center.unseen = None);
+            // A failure's red bar goes once its error is seen.
+            crate::win_taskbar::sync(cx);
         }
     }
 
@@ -558,6 +565,7 @@ impl OpCenter {
                 center.jobs.retain(Job::running);
                 center.unseen = None;
             });
+            crate::win_taskbar::sync(cx);
         }
     }
 }

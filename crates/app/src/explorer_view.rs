@@ -1032,16 +1032,28 @@ impl Explorer {
         // Elsewhere (network shares) only type icons: they read no file.
         let allowed = self.media_ok(&dir, cx);
         let thumb_px = (thumbnails && self.show_thumbnails).then(|| self.thumbnail_px());
+        let fit = self.thumbnail_fit();
         let key = |ix: usize| {
             entries.get(ix).and_then(|e| {
                 if allowed {
-                    MediaKey::sized(&dir, e, thumb_px)
+                    MediaKey::sized(&dir, e, thumb_px).map(|k| k.fitted(fit))
                 } else {
                     MediaKey::type_icon(e)
                 }
             })
         };
         let keys: Vec<Option<MediaKey>> = range.clone().map(key).collect();
+        // A shell thumbnail (a program's own handler) shows the type icon until it arrives, and
+        // keeps it if the handler has none for the file.
+        let fallbacks: Vec<Option<MediaKey>> = keys
+            .iter()
+            .zip(range.clone())
+            .map(|(k, ix)| {
+                k.as_ref()
+                    .zip(entries.get(ix))
+                    .and_then(|(k, e)| k.fallback(e))
+            })
+            .collect();
         // A page ahead, then a page back (scrolling back finds them still decoded).
         let prefetch_end = (range.end + range.len()).min(entries.len());
         let prefetch_start = range.start.saturating_sub(range.len());
@@ -1049,6 +1061,7 @@ impl Explorer {
             .iter()
             .flatten()
             .cloned()
+            .chain(fallbacks.iter().flatten().cloned())
             .chain((range.end..prefetch_end).filter_map(key))
             .chain((prefetch_start..range.start).rev().filter_map(key))
             .collect();
@@ -1056,7 +1069,12 @@ impl Explorer {
         let media = self.media.read(cx);
         // A thumbnail decoded for another icon size stands in until this size's arrives.
         keys.iter()
-            .map(|k| k.as_ref().and_then(|k| media.get_or_nearby(k)))
+            .zip(&fallbacks)
+            .map(|(k, fallback)| {
+                k.as_ref()
+                    .and_then(|k| media.get_or_nearby(k))
+                    .or_else(|| fallback.as_ref().and_then(|f| media.get(f)))
+            })
             .collect()
     }
 
@@ -1201,9 +1219,11 @@ impl Explorer {
                             .into_any_element()
                     })
                     .collect();
+                // Each tile sits in the middle of its share of the width (grid_gap).
                 div()
                     .flex()
-                    .px(theme::s_8())
+                    .pl(theme::s_8() + px((f32::from(self.grid_gap) / 2.).floor()))
+                    .gap(self.grid_gap)
                     .children(tiles)
                     .into_any_element()
             })
@@ -1211,15 +1231,15 @@ impl Explorer {
     }
 
     fn grid_list(&mut self, len: usize, focused: bool, cx: &mut Context<Self>) -> AnyElement {
-        // Pane width (preview pane already excluded) minus paper margin, list padding and
-        // scrollbar.
-        let avail = self.pane_width
-            - theme::s_8()
-            - theme::s_32()
-            - scrollbar_gutter()
-            - layout::list_gutter();
+        // Pane width (preview pane already excluded) minus the paper's right margin (8), the
+        // rows' padding on both sides (2 × 8) and the scrollbar: the grid then reaches as far on
+        // the right as on the left, as in File Explorer. Not Details' blank gutter
+        // (layout::list_gutter): the gaps between tiles leave room to right-click or start a
+        // marquee.
+        let avail = self.pane_width - theme::s_8() - theme::s_16() - scrollbar_gutter();
         let tile = self.tile();
         self.grid_cols = ((avail / tile.w).floor() as usize).max(1);
+        self.grid_gap = grid_gap(avail, tile.w, self.grid_cols);
         if std::mem::take(&mut self.recenter_grid)
             && let Some(ix) = self.cursor
         {
@@ -3039,6 +3059,13 @@ pub(crate) fn lists_shares(dir: Option<&Path>) -> bool {
     dir.and_then(arke_core::net::share_server).is_some()
 }
 
+/// Space between `cols` grid columns of `tile` wide tiles in `avail`: the leftover width shared
+/// out, in whole pixels so tiles (and their thumbnails) stay on the pixel grid.
+fn grid_gap(avail: Pixels, tile: Pixels, cols: usize) -> Pixels {
+    let spare = f32::from(avail) - f32::from(tile) * cols as f32;
+    px((spare.max(0.) / cols.max(1) as f32).floor())
+}
+
 fn plain_visual(
     entry: &Entry,
     image: Option<Arc<RenderImage>>,
@@ -3047,7 +3074,9 @@ fn plain_visual(
 ) -> AnyElement {
     if let Some(image) = image {
         // System icons are small squares and keep icon size; thumbnails fill the image area.
-        let size = if image.size(0).width.0 <= 64 {
+        let dims = image.size(0);
+        let longest = dims.width.0.max(dims.height.0);
+        let size = if u32::try_from(longest).unwrap_or(u32::MAX) <= crate::media::SYSTEM_ICON_SIZE {
             icon_size
         } else {
             image_size
@@ -3678,4 +3707,25 @@ impl Explorer {
 fn sideways_is_not_down(mut list: gpui::UniformList) -> gpui::UniformList {
     list.style().restrict_scroll_to_axis = Some(true);
     list
+}
+
+#[cfg(test)]
+mod grid_gap_tests {
+    use gpui::px;
+
+    use super::grid_gap;
+
+    #[test]
+    fn the_leftover_width_is_shared_between_columns() {
+        // 4 tiles of 100 in 460: 60 left, 15 per column, so the grid spans the pane.
+        assert_eq!(grid_gap(px(460.), px(100.), 4), px(15.));
+        let used = (100. + 15.) * 4.;
+        assert!(460. - used < 4., "at most a pixel per column left over");
+    }
+
+    #[test]
+    fn gaps_are_whole_pixels_and_never_negative() {
+        assert_eq!(grid_gap(px(463.), px(100.), 4), px(15.));
+        assert_eq!(grid_gap(px(90.), px(100.), 1), px(0.));
+    }
 }

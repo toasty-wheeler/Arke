@@ -3244,6 +3244,22 @@ settings.folder_views_desc:
   es: Las carpetas se reabren con la vista y el orden que eligió por última vez
   pt-BR: As pastas reabrem com a exibição e a ordenação que você escolheu por último
   ja: フォルダーを開くと、前回選んだ表示と並べ替えが適用されます
+settings.auto_folder_views:
+  en: "Pick the view from folder contents"
+  zh-TW: "依資料夾內容選擇檢視"
+  zh-CN: "根据文件夹内容选择视图"
+  de: Ansicht nach Ordnerinhalt wählen
+  es: Elegir la vista según el contenido
+  pt-BR: Escolher a exibição pelo conteúdo da pasta
+  ja: フォルダーの内容から表示を選ぶ
+settings.auto_folder_views_desc:
+  en: "Folders of pictures or videos open as icons, like in File Explorer, until you pick a view there"
+  zh-TW: "以圖片或影片為主的資料夾會以圖示開啟，如同檔案總管，直到你在該處選擇檢視"
+  zh-CN: "以图片或视频为主的文件夹会以图标打开，如同文件资源管理器，直到你在该处选择视图"
+  de: Ordner mit Bildern oder Videos öffnen als Symbole wie im Explorer, bis Sie dort eine Ansicht wählen
+  es: Las carpetas de imágenes o vídeos se abren como iconos, como en el Explorador, hasta que elija una vista
+  pt-BR: Pastas de imagens ou vídeos abrem como ícones, como no Explorador, até você escolher uma exibição
+  ja: 画像や動画のフォルダーはエクスプローラーと同じくアイコンで開きます（そこで表示を選ぶまで）
 settings.folder_views_reset:
   en: "Reset folder views"
   zh-TW: "重設資料夾檢視"

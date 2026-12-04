@@ -704,6 +704,12 @@ impl Shell for RemoteShell {
     fn type_icon(&self, ext: &str) -> Option<arke_core::thumbs::Thumbnail> {
         self.inner.type_icon(ext)
     }
+    fn thumbnail_treatment(&self, ext: &str) -> crate::shell::ThumbnailTreatment {
+        self.inner.thumbnail_treatment(ext)
+    }
+    fn opener_icon(&self, ext: &str) -> Option<arke_core::thumbs::Thumbnail> {
+        self.inner.opener_icon(ext)
+    }
     fn video_thumbnail(
         &self,
         path: &Path,
@@ -713,6 +719,16 @@ impl Shell for RemoteShell {
             return Ok(None);
         }
         self.inner.video_thumbnail(path, max_side)
+    }
+    fn shell_thumbnail(
+        &self,
+        path: &Path,
+        max_side: u32,
+    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+        if remote(path).is_some() {
+            return Ok(None);
+        }
+        self.inner.shell_thumbnail(path, max_side)
     }
     fn shell_menu(
         &self,

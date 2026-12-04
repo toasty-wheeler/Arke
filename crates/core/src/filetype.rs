@@ -140,6 +140,22 @@ pub fn can_pdf_thumbnail(entry: &Entry) -> bool {
         && entry.extension() == "pdf"
 }
 
+/// Files that may get their thumbnail from a thumbnail handler a program registered with Windows
+/// (PureRef's `.pur`, Clip Studio's `.clip`, a `.psd` or `.heic` codec, …), made in a separate
+/// process like videos. Only what Arke doesn't thumbnail itself; whether the type has a handler
+/// is looked up separately (the registry is read off the UI thread). Not cloud placeholders:
+/// making one reads the file, which would download it.
+pub fn can_shell_thumbnail(entry: &Entry) -> bool {
+    entry.kind == EntryKind::File
+        && !entry.is_cloud_placeholder()
+        && entry.size > 0
+        && !entry.extension().is_empty()
+        && !wants_system_icon(entry)
+        && !can_thumbnail(entry)
+        && !can_video_thumbnail(entry)
+        && entry.extension() != "pdf"
+}
+
 /// Formats we can decode in Rust for thumbnails (`.ico` uses the system icon).
 pub fn can_thumbnail(entry: &Entry) -> bool {
     entry.kind == EntryKind::File

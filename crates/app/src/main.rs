@@ -57,6 +57,7 @@ mod commands;
 mod crashlog;
 mod explorer;
 mod folder_handler;
+mod folder_type;
 mod folder_views;
 mod frame_probe;
 mod global_search;
@@ -96,6 +97,7 @@ mod spring;
 mod teracopy;
 mod text_input;
 mod theme;
+mod thumb_dress;
 mod thumb_host;
 mod tray;
 mod uninstall;
@@ -134,6 +136,7 @@ mod win_purge;
 mod win_recycle;
 mod win_registry;
 mod win_takeover;
+mod win_taskbar;
 mod win_viewsite;
 mod win_virtual_drop;
 mod workspace;
@@ -1446,8 +1449,12 @@ fn start_type_names(cx: &mut App) {
     arke_core::format::start_type_names(win_dragimage::registered_type_name, move || {
         let _ = tx.try_send(());
     });
+    let notify_thumbs = notify.clone();
     media::start_icon_probe(win_dragimage::registered_default_icon, move || {
         let _ = notify.try_send(());
+    });
+    media::start_thumbnailer_probe(win_dragimage::registered_thumbnailer, move || {
+        let _ = notify_thumbs.try_send(());
     });
     cx.spawn(async move |cx| {
         while rx.recv_async().await.is_ok() {

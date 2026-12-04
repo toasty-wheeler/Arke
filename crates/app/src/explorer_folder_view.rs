@@ -13,15 +13,24 @@
 //!   folders keep theirs. "Reset folder views" puts tabs showing a remembered view back on the
 //!   defaults.
 //!
+//! - A folder with no remembered view opens as Icons when File Explorer would call it a Pictures
+//!   or Videos folder (`folder_type.rs`): its `desktop.ini` says so, it is the Pictures or Videos
+//!   known folder, or most of its files are pictures or videos. This is decided again on each
+//!   visit and never recorded, so it follows what the folder holds; picking a view there records
+//!   it as usual and that wins from then on. Off with "Pick the view from folder contents".
+//!
 //! With it off, a tab keeps its own view and sort and follows the defaults until changed, as
 //! before; nothing is recorded or applied.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
-use arke_core::{NavKind, SortColumn, SortSpec};
+use arke_core::{Entry, NavKind, SortColumn, SortSpec};
 use gpui::{Context, Entity};
 
 use super::{Explorer, IconSize, ViewMode};
+use crate::folder_type::{self, FolderType};
 use crate::folder_views::{FolderView, FolderViewStore, folder_key};
 use crate::shell::{KnownFolder, PlaceKind};
 
@@ -73,16 +82,36 @@ pub(super) struct State {
     resets: u64,
     /// The memory had finished loading when last seen
     loaded: bool,
+    /// "Pick the view from folder contents" is on
+    auto_enabled: bool,
+    /// The folder being opened or shown has no remembered view: its view is picked from its type
+    auto: Option<AutoView>,
+}
+
+/// What is known so far about the type of a folder with no remembered view.
+struct AutoView {
+    /// `folder_key` of the folder
+    key: String,
+    /// Its `desktop.ini` was read (or there is none to read)
+    ini_read: bool,
+    /// The type its `desktop.ini` sets
+    ini: Option<FolderType>,
+    /// Its complete listing, once in
+    entries: Option<Arc<Vec<Entry>>>,
+    /// Asked again once, for types whose thumbnail handler lookup hadn't answered yet
+    retried: bool,
 }
 
 impl State {
-    pub(super) const fn new(enabled: bool, store: &FolderViewStore) -> Self {
+    pub(super) const fn new(enabled: bool, auto: bool, store: &FolderViewStore) -> Self {
         Self {
             enabled,
             applied: false,
             downloads: false,
             resets: store.resets(),
             loaded: store.loaded(),
+            auto_enabled: auto,
+            auto: None,
         }
     }
 }
@@ -151,6 +180,10 @@ impl Explorer {
         };
         self.folder_view.applied = remembered.is_some();
         self.folder_view.downloads = remembered.is_none() && self.is_downloads(target);
+        self.folder_view.auto = None;
+        if remembered.is_none() && self.folder_view.auto_enabled {
+            self.start_auto_view(target, cx);
+        }
         // Only the field: the listing about to be requested comes sorted this way, and the folder
         // being left shouldn't be re-sorted for the moment it stays on screen.
         self.sort = sort;
@@ -196,6 +229,123 @@ impl Explorer {
             || (target_parent.is_some() && target_parent == here_parent)
     }
 
+    /// Starts finding out the type of `target`, which has no remembered view: its `desktop.ini`
+    /// is read in the background, and the listing is looked at once complete.
+    fn start_auto_view(&mut self, target: &Path, cx: &mut Context<Self>) {
+        let key = folder_key(target);
+        // Remote folders (SFTP, WebDAV) aren't paths Windows can read.
+        let remote = arke_core::remote::is_remote(target);
+        self.folder_view.auto = Some(AutoView {
+            key: key.clone(),
+            ini_read: remote,
+            ini: None,
+            entries: None,
+            retried: false,
+        });
+        if remote {
+            return;
+        }
+        let ini_path = target.join("desktop.ini");
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    std::fs::read(&ini_path)
+                        .ok()
+                        .and_then(|bytes| folder_type::from_desktop_ini(&bytes))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(auto) = this.folder_view.auto.as_mut().filter(|a| a.key == key) {
+                    auto.ini_read = true;
+                    auto.ini = found;
+                    this.decide_auto_view(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// A complete listing of `path` arrived: what it holds decides its view if nothing else does.
+    pub(super) fn folder_view_on_listing(
+        &mut self,
+        path: &Path,
+        entries: &Arc<Vec<Entry>>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = folder_key(path);
+        if let Some(auto) = self.folder_view.auto.as_mut().filter(|a| a.key == key)
+            && auto.entries.is_none()
+        {
+            auto.entries = Some(Arc::clone(entries));
+            self.decide_auto_view(cx);
+        }
+    }
+
+    /// Once both the `desktop.ini` and the listing are in, shows a Pictures or Videos folder as
+    /// Icons. Nothing is recorded.
+    fn decide_auto_view(&mut self, cx: &mut Context<Self>) {
+        if self.search_mode || self.view_mode == ViewMode::Columns {
+            return;
+        }
+        let Some(auto) = self.folder_view.auto.as_ref() else {
+            return;
+        };
+        let (true, Some(entries)) = (auto.ini_read, auto.entries.clone()) else {
+            return;
+        };
+        let ini = auto.ini;
+        let here = self.display_path().map(folder_key);
+        if here.as_ref() != Some(&auto.key) {
+            return;
+        }
+        let known = self.known_folder_type(&auto.key);
+        let mut unknown = false;
+        let folder_type = ini.or(known).unwrap_or_else(|| {
+            folder_type::from_entries(&entries, |e| {
+                crate::media::shell_thumbnail_known(e).unwrap_or_else(|| {
+                    unknown = true;
+                    false
+                })
+            })
+        });
+        if folder_type.wants_icons() {
+            self.set_view_mode(ViewMode::Icons, cx);
+            cx.notify();
+        } else if unknown && let Some(auto) = self.folder_view.auto.as_mut().filter(|a| !a.retried)
+        {
+            // Some types' thumbnail handlers were still being looked up: once they are in, the
+            // files with one may make this a Pictures folder.
+            auto.retried = true;
+            let key = auto.key.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.folder_view.auto.as_ref().is_some_and(|a| a.key == key) {
+                        this.decide_auto_view(cx);
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// The type of the Pictures and Videos known folders.
+    fn known_folder_type(&self, key: &str) -> Option<FolderType> {
+        self.places.iter().find_map(|p| {
+            if folder_key(&p.path) != key {
+                return None;
+            }
+            match p.kind {
+                PlaceKind::Folder(KnownFolder::Pictures) => Some(FolderType::Pictures),
+                PlaceKind::Folder(KnownFolder::Videos) => Some(FolderType::Videos),
+                _ => None,
+            }
+        })
+    }
+
     /// The navigation opened its folder.
     pub(super) fn folder_view_on_commit(&mut self, pending: PendingView, cx: &mut Context<Self>) {
         if pending.record {
@@ -228,6 +378,8 @@ impl Explorer {
         let Some(path) = self.current_path().map(Path::to_path_buf) else {
             return;
         };
+        // Picked by the user: the folder's type no longer decides
+        self.folder_view.auto = None;
         self.folder_view.applied = true;
         self.folder_view.downloads = false;
         let view = FolderView {
@@ -241,8 +393,12 @@ impl Explorer {
     }
 
     /// Settings changed: follow the switch, and say how new defaults apply to this tab.
-    pub(super) const fn folder_view_settings(&mut self, remember: bool) -> DefaultsPolicy {
+    pub(super) fn folder_view_settings(&mut self, remember: bool, auto: bool) -> DefaultsPolicy {
         let enabled = remember && self.bench.is_none();
+        self.folder_view.auto_enabled = auto && self.bench.is_none();
+        if !self.folder_view.auto_enabled {
+            self.folder_view.auto = None;
+        }
         if enabled != self.folder_view.enabled {
             self.folder_view.enabled = enabled;
             // Off: back to a view of the tab's own, nothing is "remembered" anymore
